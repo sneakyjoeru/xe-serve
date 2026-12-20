@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -77,8 +78,48 @@ public:
             std::sort(current.begin(), current.end());
             if (!streak) {
                 expected = std::move(current);
-            } else if (current != expected) {
-                break;
+            } else {
+                // Collapse digit runs inside string values only: numeric array
+                // reordering ([2,1] vs [1,2]) must stay distinct, but counter-
+                // varying strings ("h1.txt" vs "h2.txt") must not.
+                std::function<std::string(const JsonVal&)> collapsed_value =
+                    [&](const JsonVal& value) -> std::string {
+                    if (value.type == JsonVal::String) return digits_collapsed(value.str);
+                    if (value.type == JsonVal::Array) {
+                        std::string out;
+                        for (const auto& element : value.arr) out += collapsed_value(element) + ",";
+                        return out;
+                    }
+                    if (value.type == JsonVal::Object) {
+                        std::string out;
+                        for (const auto& [key, element] : value.obj) out += key + "=" + collapsed_value(element) + ";";
+                        return out;
+                    }
+                    if (value.type == JsonVal::Number) return value.is_int ? std::to_string(value.i64) : std::to_string(value.num);
+                    return digits_collapsed(value.str);
+                };
+                std::string current_collapsed, expected_collapsed;
+                for (const auto& call : current) {
+                    JsonVal parsed;
+                    try {
+                        parsed = JsonParser::parse_document(call.second);
+                    } catch (const std::runtime_error&) {
+                        current_collapsed += call.first + "=" + digits_collapsed(call.second) + ";";
+                        continue;
+                    }
+                    current_collapsed += call.first + "=" + collapsed_value(parsed) + ";";
+                }
+                for (const auto& call : expected) {
+                    JsonVal parsed;
+                    try {
+                        parsed = JsonParser::parse_document(call.second);
+                    } catch (const std::runtime_error&) {
+                        expected_collapsed += call.first + "=" + digits_collapsed(call.second) + ";";
+                        continue;
+                    }
+                    expected_collapsed += call.first + "=" + collapsed_value(parsed) + ";";
+                }
+                if (current != expected && current_collapsed != expected_collapsed) break;
             }
 
             // Results refine the reason; the exact repeated call multiset is sufficient by itself.
@@ -119,6 +160,9 @@ public:
             return {};
         }
         if (last_ && *last_ == *call) {
+            ++repeats_;
+        } else if (last_ && digits_collapsed(last_->first) == digits_collapsed(call->first) &&
+                   digits_collapsed(last_->second) == digits_collapsed(call->second)) {
             ++repeats_;
         } else {
             last_ = std::move(*call);
@@ -239,6 +283,26 @@ private:
         }
         if (parsed.type != JsonVal::Object) return {};
         return Call{std::string(name), json_stringify(parsed)};
+    }
+
+    // Collapse digit runs so counter-varying calls (h1.txt, h2.txt, ...) compare
+    // equal: a loop that only bumps a number is still a loop.
+    static std::string digits_collapsed(std::string_view text) {
+        std::string out;
+        out.reserve(text.size());
+        bool in_digits = false;
+        for (const char c : text) {
+            if (c >= '0' && c <= '9') {
+                if (!in_digits) {
+                    out += '#';
+                    in_digits = true;
+                }
+                continue;
+            }
+            in_digits = false;
+            out += c;
+        }
+        return out;
     }
 
     static std::string_view trim_ascii(std::string_view text) noexcept {
