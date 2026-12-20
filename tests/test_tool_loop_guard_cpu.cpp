@@ -295,6 +295,25 @@ void test_history_classification() {
     const auto two_turns = repeated_history(2, arguments, [](int) { return std::string("same success"); });
     check(!failure_guard.check_history(as_span(two_turns)),
           "two repeated history turns never trip threshold three");
+
+    std::vector<ChatMessage> counter_history;
+    ChatMessage cu; cu.role = "user"; cu.content = "start"; counter_history.push_back(cu);
+    for (int i = 0; i < 3; ++i) {
+        const std::string id = "cc" + std::to_string(i);
+        append_turn(counter_history, {chat_call(id, "lookup", "{\"command\":\"cat /tmp/h" + std::to_string(i) + ".txt\"}")});
+        counter_history.push_back(tool_message(id, "ok"));
+    }
+    const auto counter = failure_guard.check_history(as_span(counter_history));
+    check(counter && counter->reason == ToolLoopGuard::Reason::IdenticalResults,
+          "history calls differing only in a digit counter trip the guard");
+
+    ToolLoopGuard streaming(3);
+    check(!streaming.observe("lookup", R"({"file":"h1.txt"})") &&
+              !streaming.observe("lookup", R"({"file":"h2.txt"})"),
+          "counter-varying streaming calls do not trip below threshold");
+    const auto third = streaming.observe("lookup", R"({"file":"h3.txt"})");
+    check(third && third->reason == ToolLoopGuard::Reason::SameTurn,
+          "counter-varying streaming calls trip at threshold");
 }
 
 void test_parallel_multiset_and_breaks() {
